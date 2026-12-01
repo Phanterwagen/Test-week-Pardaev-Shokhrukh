@@ -1,7 +1,9 @@
 import sqlite3
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StrictInt
 
 from app.db import get_connection, init_db
@@ -15,6 +17,38 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Warehouse API", lifespan=lifespan)
+
+
+def explain_error(err: dict) -> str:
+    # err — одна ошибка от Pydantic, например:
+    # {"type": "greater_than", "loc": ("body", "qty"), ...}
+    # loc = ("body", "qty") — ошибка в поле qty;
+    # loc = ("body",) — ошибка во всём теле запроса (например, его нет).
+    field = err["loc"][-1] if len(err["loc"]) > 1 else None
+    kind = err["type"]
+
+    if kind == "json_invalid":
+        return "Тело запроса — некорректный JSON"
+    if kind == "missing":
+        return f"Поле {field} обязательно" if field else "Тело запроса обязательно"
+    if field == "qty":
+        return "qty должно быть целым числом больше 0"
+    if kind == "string_too_short":
+        return f"Поле {field} не может быть пустым"
+    if kind == "string_too_long":
+        return f"Поле {field} слишком длинное (максимум символов: {err['ctx']['max_length']})"
+    if kind == "string_type":
+        return f"Поле {field} должно быть строкой"
+    return f"Некорректное значение поля {field}"
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request: Request, exc: RequestValidationError):
+    # FastAPI вызывает эту функцию вместо стандартного ответа 422.
+    # Код остаётся 422, меняем только текст на понятный и в том же
+    # формате, что у 404 и 409: {"detail": "строка"}.
+    messages = [explain_error(err) for err in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": "; ".join(messages)})
 
 
 class ProductCreate(BaseModel):
