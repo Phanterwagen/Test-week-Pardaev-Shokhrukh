@@ -2,7 +2,7 @@ import sqlite3
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 from app.db import get_connection, init_db
 
@@ -26,6 +26,22 @@ class Product(BaseModel):
     sku: str
     name: str
     qty: int
+
+
+class QtyChange(BaseModel):
+    # StrictInt: принимаем только настоящее целое число из JSON.
+    # 2.5, "5", true — отклоняются. gt=0 — строго больше нуля.
+    qty: StrictInt = Field(gt=0)
+
+
+def fetch_product(conn, sku: str):
+    return conn.execute(
+        "SELECT sku, name, qty FROM products WHERE sku = ?", (sku,)
+    ).fetchone()
+
+
+def not_found(sku: str):
+    return HTTPException(status_code=404, detail=f"Товар с артикулом '{sku}' не найден")
 
 
 @app.post("/products", status_code=201, response_model=Product)
@@ -56,3 +72,51 @@ def list_products():
     finally:
         conn.close()
     return [Product(**dict(row)) for row in rows]
+
+
+@app.post("/products/{sku}/receive", response_model=Product)
+def receive_product(sku: str, data: QtyChange):
+    conn = get_connection()
+    try:
+        with conn:
+            cur = conn.execute(
+                "UPDATE products SET qty = qty + ? WHERE sku = ?",
+                (data.qty, sku),
+            )
+            if cur.rowcount == 0:
+                # Ни одна строка не обновилась — такого товара нет
+                raise not_found(sku)
+            row = fetch_product(conn, sku)
+    finally:
+        conn.close()
+    return Product(**dict(row))
+
+
+@app.post("/products/{sku}/ship", response_model=Product)
+def ship_product(sku: str, data: QtyChange):
+    conn = get_connection()
+    try:
+        with conn:
+            # Проверка и списание в ОДНОМ запросе: строка обновится,
+            # только если остатка хватает (qty >= запрошенного).
+            # Так два одновременных списания не уведут остаток в минус.
+            cur = conn.execute(
+                "UPDATE products SET qty = qty - ? WHERE sku = ? AND qty >= ?",
+                (data.qty, sku, data.qty),
+            )
+            if cur.rowcount == 0:
+                # Не обновилось: либо товара нет, либо не хватает остатка
+                row = fetch_product(conn, sku)
+                if row is None:
+                    raise not_found(sku)
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Недостаточно товара '{sku}': на остатке {row['qty']}, "
+                        f"запрошено к списанию {data.qty}"
+                    ),
+                )
+            row = fetch_product(conn, sku)
+    finally:
+        conn.close()
+    return Product(**dict(row))
