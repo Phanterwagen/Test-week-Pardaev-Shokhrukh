@@ -68,6 +68,21 @@ class QtyChange(BaseModel):
     qty: StrictInt = Field(gt=0)
 
 
+class Movement(BaseModel):
+    kind: str  # "receive" — приёмка, "ship" — списание
+    qty: int
+    created_at: str  # время в UTC, например "2026-12-03T08:51:00Z"
+
+
+def record_movement(conn, sku: str, kind: str, qty: int):
+    # Вызывается внутри той же транзакции, что и изменение остатка:
+    # либо записалось и то и другое, либо ничего.
+    conn.execute(
+        "INSERT INTO movements (sku, kind, qty) VALUES (?, ?, ?)",
+        (sku, kind, qty),
+    )
+
+
 def fetch_product(conn, sku: str):
     return conn.execute(
         "SELECT sku, name, qty FROM products WHERE sku = ?", (sku,)
@@ -120,6 +135,7 @@ def receive_product(sku: str, data: QtyChange):
             if cur.rowcount == 0:
                 # Ни одна строка не обновилась — такого товара нет
                 raise not_found(sku)
+            record_movement(conn, sku, "receive", data.qty)
             row = fetch_product(conn, sku)
     finally:
         conn.close()
@@ -150,7 +166,23 @@ def ship_product(sku: str, data: QtyChange):
                         f"запрошено к списанию {data.qty}"
                     ),
                 )
+            record_movement(conn, sku, "ship", data.qty)
             row = fetch_product(conn, sku)
     finally:
         conn.close()
     return Product(**dict(row))
+
+
+@app.get("/products/{sku}/history", response_model=list[Movement])
+def product_history(sku: str):
+    conn = get_connection()
+    try:
+        if fetch_product(conn, sku) is None:
+            raise not_found(sku)
+        rows = conn.execute(
+            "SELECT kind, qty, created_at FROM movements WHERE sku = ? ORDER BY id",
+            (sku,),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [Movement(**dict(row)) for row in rows]

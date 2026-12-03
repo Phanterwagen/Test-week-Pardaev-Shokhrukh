@@ -28,5 +28,18 @@ def init_db():
                 )
                 """
             )
+            # Журнал движений: каждая приёмка и каждое списание — одна строка.
+            # created_at база заполняет сама текущим временем в UTC.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS movements (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    sku        TEXT NOT NULL REFERENCES products(sku),
+                    kind       TEXT NOT NULL CHECK (kind IN ('receive', 'ship')),
+                    qty        INTEGER NOT NULL CHECK (qty > 0),
+                    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+                )
+                """
+            )
     finally:
         conn.close()
